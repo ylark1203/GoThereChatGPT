@@ -1,0 +1,5 @@
+# 忽略 dev 文件夹
+/dev/
+
+# 忽略 .history 文件夹
+/.history/
