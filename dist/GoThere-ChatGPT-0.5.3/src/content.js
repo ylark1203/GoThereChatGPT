@@ -1542,8 +1542,8 @@
 
     for (let attempt = 0; attempt < NAVIGATION_ALIGN_ATTEMPTS; attempt += 1) {
       if (!isNavigationCurrent(sequence)) return null;
-      const el = resolver();
-      if (!el || !el.isConnected) return null;
+      const el = await waitForNavigationTarget(resolver, sequence, attempt === 0 ? 1800 : 900);
+      if (!el) continue;
       last = el;
       const container = findScrollContainer(el) || document.scrollingElement;
       scrollToTurn(el, attempt === 0 ? null : 'auto');
@@ -1555,8 +1555,8 @@
       );
       if (!isNavigationCurrent(sequence)) return null;
 
-      const fresh = resolver();
-      if (!fresh || !fresh.isConnected) return null;
+      const fresh = await waitForNavigationTarget(resolver, sequence, 900);
+      if (!fresh) continue;
       last = fresh;
       const freshContainer = findScrollContainer(fresh) || document.scrollingElement;
       const offset = getElementOffsetTop(fresh, freshContainer);
@@ -1571,7 +1571,28 @@
       }
     }
 
-    return last && last.isConnected ? last : null;
+    // Do not report success merely because the last recycled node still exists;
+    // callers need an element that passed the position verification above.
+    return null;
+  }
+
+  // Virtualized ChatGPT lists can briefly unmount a target while recycling rows.
+  // Treat that as a transient state and re-resolve by message identity instead
+  // of failing the whole navigation transaction immediately.
+  async function waitForNavigationTarget(resolver, sequence, timeout = 1800) {
+    const started = performance.now();
+    let lastScan = 0;
+    while (performance.now() - started < timeout) {
+      if (!isNavigationCurrent(sequence)) return null;
+      const target = resolver();
+      if (target && target.isConnected && isRendered(target)) return target;
+      if (performance.now() - lastScan >= 180) {
+        scanConversation();
+        lastScan = performance.now();
+      }
+      await sleep(90);
+    }
+    return null;
   }
 
   async function revealHeadingElement(descriptor, sequence) {
@@ -1603,7 +1624,11 @@
         }
       }
 
-      const promptEl = findPromptElementFor(descriptor);
+      const promptEl = await waitForNavigationTarget(
+        () => findPromptElementFor(descriptor),
+        sequence,
+        900,
+      );
       if (!promptEl) return null;
       const scroller = findScrollContainer(promptEl) || document.scrollingElement;
       const bounds = getScrollBounds(scroller);
@@ -1623,7 +1648,11 @@
   }
 
   async function revealDestination(sequence, descriptor) {
-    let prompt = findPromptElementFor(descriptor);
+    let prompt = await waitForNavigationTarget(
+      () => findPromptElementFor(descriptor),
+      sequence,
+      500,
+    );
     if (!prompt) {
       const routeKey = getConversationRoute()?.key || '';
       setStatus('正在定位消息…');
