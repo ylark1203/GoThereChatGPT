@@ -111,6 +111,10 @@
     hoverSuppressed: false,
     scrollContainer: null,
     scrollContainerMeta: null,
+    observerRoot: null,
+    keyElementIndex: new Map(),
+    indexedRoot: null,
+    headingCache: new WeakMap(),
     scanTimer: 0,
     closeTimer: 0,
     activeRaf: 0,
@@ -132,6 +136,8 @@
     pinnedLanding: null,
     turnMutationSeq: 0,
     lastTurnMutationAt: 0,
+    lastScanMutationSeq: -1,
+    lastScanRouteKey: '',
     statusTimer: 0,
     tickPromptIndexes: [],
   };
@@ -214,8 +220,21 @@
   }
 
   function observePage() {
+    const observerRoot = state.scrollContainer && state.scrollContainer.isConnected
+      ? state.scrollContainer
+      : (document.querySelector(DOM_TIERS[0])?.parentElement || document.body);
+    state.observerRoot = observerRoot;
     const pageObserver = new MutationObserver((mutations) => {
       for (const mutation of mutations) {
+        if (mutation.type === 'childList') {
+          for (const node of mutation.addedNodes) {
+            if (node.nodeType === Node.ELEMENT_NODE) indexElementTree(node);
+          }
+          const cacheRoot = mutation.target instanceof Element
+            ? mutation.target.closest(ASSISTANT_SELECTOR)
+            : null;
+          if (cacheRoot) state.headingCache.delete(cacheRoot);
+        }
         if (mutation.type === 'characterData') {
           const parent = mutation.target.parentElement;
           if (parent && parent.closest(USER_CONTEXT_SELECTOR)) {
@@ -230,14 +249,19 @@
         const target = mutation.target.nodeType === Node.ELEMENT_NODE
           ? mutation.target
           : mutation.target.parentElement;
-        if (target && target.closest(ASSISTANT_SELECTOR)) continue;
+        if (target && target.closest(ASSISTANT_SELECTOR)) {
+          const hasHeading = mutation.type === 'childList'
+            && Array.from(mutation.addedNodes).some((node) => node.nodeType === Node.ELEMENT_NODE
+              && (node.matches?.(HEADING_SELECTOR) || node.querySelector?.(HEADING_SELECTOR)));
+          if (!hasHeading) continue;
+        }
         state.turnMutationSeq += 1;
         state.lastTurnMutationAt = performance.now();
         scheduleScan();
         return;
       }
     });
-    pageObserver.observe(document.body, {
+    pageObserver.observe(observerRoot, {
       childList: true,
       subtree: true,
       characterData: true,
@@ -284,6 +308,8 @@
 
   function scanConversation() {
     const route = syncRouteState();
+    state.lastScanMutationSeq = state.turnMutationSeq;
+    state.lastScanRouteKey = route.key;
     applyCachedApi(route);
 
     const turns = collectTurns();
@@ -309,15 +335,16 @@
       const previousRows = state.rows;
       state.turns = turns;
       const nextRows = buildOutlineRows(turns);
-      const sameOutline = nextRows.length === previousRows.length
-        && nextRows.every((row, index) => {
-          const previous = previousRows[index];
-          return row.kind === previous.kind && row.promptIndex === previous.promptIndex
-            && row.text === previous.text && row.level === previous.level
-            && row.hasChildren === previous.hasChildren;
-        });
+        const sameOutline = nextRows.length === previousRows.length
+          && nextRows.every((row, index) => {
+            const previous = previousRows[index];
+            return row.kind === previous.kind && row.promptIndex === previous.promptIndex
+              && row.level === previous.level
+              && row.hasChildren === previous.hasChildren;
+          });
       if (sameOutline) {
         state.rows = nextRows;
+        updateOutlineRowLabels(nextRows);
         scheduleActiveUpdate();
       } else {
         rebuild(turns, nextRows);
@@ -329,6 +356,7 @@
   }
 
   function collectTurns() {
+    ensureElementIndex();
     const domTurns = collectDomTurns();
     const lookup = createScanLookup(domTurns, state.turns);
     const transcriptTurns = collectTranscriptTurns(lookup);
@@ -516,27 +544,8 @@
     const containerHeadings = new Map();
     const getAttrMap = () => {
       if (attrMap) return attrMap;
-      attrMap = new Map();
-      const addKey = (key, el) => {
-        if (key && !attrMap.has(key)) attrMap.set(key, el);
-      };
-      const selector = [
-        '[data-message-id]',
-        '[data-chatgpt-selection-message-id]',
-        '[data-turn-id-container]',
-        '[data-chatgpt-search-message-ids]',
-        '[data-turn-key]',
-      ].join(', ');
-      for (const el of document.querySelectorAll(selector)) {
-        addKey(el.getAttribute('data-message-id'), el);
-        addKey(el.getAttribute('data-chatgpt-selection-message-id'), el);
-        addKey(el.getAttribute('data-turn-id-container'), el);
-        const messageIds = el.getAttribute('data-chatgpt-search-message-ids');
-        if (messageIds) {
-          for (const part of messageIds.trim().split(/\s+/)) addKey(part, el);
-        }
-        addKey(el.getAttribute('data-turn-key'), el);
-      }
+      ensureElementIndex();
+      attrMap = state.keyElementIndex;
       return attrMap;
     };
 
@@ -698,6 +707,10 @@
       if (lookup) {
         node = lookup.getAttrMap().get(key) || null;
       } else {
+        ensureElementIndex();
+        node = state.keyElementIndex.get(key) || null;
+      }
+      if (!node && !lookup) {
         const escaped = escapeSelectorValue(key);
         try {
           node = document.querySelector([
@@ -732,6 +745,37 @@
       'article',
       TURN_SELECTOR,
     ].join(', ')) || node;
+  }
+
+  function indexElementTree(root) {
+    if (!root || root.nodeType !== Node.ELEMENT_NODE) return;
+    const add = (el, key) => {
+      if (key && !state.keyElementIndex.has(key)) state.keyElementIndex.set(key, el);
+    };
+    const index = (el) => {
+      add(el, el.id);
+      add(el, el.getAttribute('data-message-id'));
+      add(el, el.getAttribute('data-chatgpt-selection-message-id'));
+      add(el, el.getAttribute('data-turn-id-container'));
+      add(el, el.getAttribute('data-turn-key'));
+      const ids = el.getAttribute('data-chatgpt-search-message-ids');
+      if (ids) ids.trim().split(/\s+/).forEach((key) => add(el, key));
+    };
+    index(root);
+    if (root.querySelectorAll) {
+      root.querySelectorAll('[id], [data-message-id], [data-chatgpt-selection-message-id], [data-turn-id-container], [data-turn-key], [data-chatgpt-search-message-ids]')
+        .forEach(index);
+    }
+  }
+
+  function ensureElementIndex() {
+    const root = state.observerRoot && state.observerRoot.isConnected
+      ? state.observerRoot
+      : document.body;
+    if (state.indexedRoot === root && state.keyElementIndex.size) return;
+    state.keyElementIndex.clear();
+    state.indexedRoot = root;
+    indexElementTree(root);
   }
 
   function mergeTranscriptAndDom(transcriptTurns, domTurns) {
@@ -1452,6 +1496,23 @@
     setScrollTopOf(container, bounds.start, 'auto');
   }
 
+  function captureScrollAnchor(container) {
+    const visible = state.turns.find((turn) => {
+      if (!turn.el || !turn.el.isConnected || !isRendered(turn.el)) return false;
+      const rect = turn.el.getBoundingClientRect();
+      const viewport = getClientHeight(container);
+      return rect.bottom > 0 && rect.top < viewport;
+    });
+    if (!visible) return null;
+    return { el: visible.el, top: visible.el.getBoundingClientRect().top };
+  }
+
+  function restoreScrollAnchor(container, anchor) {
+    if (!anchor || !anchor.el || !anchor.el.isConnected) return;
+    const delta = anchor.el.getBoundingClientRect().top - anchor.top;
+    if (Math.abs(delta) > 1) setScrollTopOf(container, getScrollTopOf(container) + delta, 'auto');
+  }
+
   async function waitForHistoryCycle(container, descriptor, sequence) {
     const baselineMutationSeq = state.turnMutationSeq;
     await sleep(90);
@@ -1553,6 +1614,8 @@
     let unresponsive = 0;
     let lastMin = Infinity;
 
+    let anchored = false;
+    let anchor = null;
     for (let pass = 0; pass < HISTORY_MAX_PASSES; pass += 1) {
       if (!isNavigationCurrent(sequence)) return null;
       const existing = findPromptElementFor(descriptor);
@@ -1565,12 +1628,17 @@
       if (mounted.max >= 0 && wanted > mounted.max) {
         return sweepToPrompt(descriptor, sequence);
       }
-      await scrollToHistoryStart(container, sequence);
+      if (!anchored) {
+        anchor = captureScrollAnchor(container);
+        await scrollToHistoryStart(container, sequence);
+        anchored = true;
+      }
       if (!isNavigationCurrent(sequence)) return null;
 
       const cycle = await waitForHistoryCycle(container, descriptor, sequence);
       if (!isNavigationCurrent(sequence)) return null;
       scanConversation();
+      restoreScrollAnchor(container, anchor);
       const found = findPromptElementFor(descriptor);
       if (found) return found;
 
@@ -2151,7 +2219,13 @@
   }
 
   function extractContainerHeadings(container) {
-    if (!container || !container.querySelector(HEADING_SELECTOR)) return [];
+    if (!container) return [];
+    const cached = state.headingCache.get(container);
+    if (cached) return cached;
+    if (!container.querySelector(HEADING_SELECTOR)) {
+      state.headingCache.set(container, []);
+      return [];
+    }
     const headings = [];
     for (const el of container.querySelectorAll(HEADING_SELECTOR)) {
       if (!isRendered(el)) continue;
@@ -2162,6 +2236,7 @@
       if (!text) continue;
       headings.push({ el, text, rawLevel: headingLevel(el) });
     }
+    state.headingCache.set(container, headings);
     return headings;
   }
 
@@ -2362,6 +2437,20 @@
     applyActiveRow(computeActiveRowIndex(), { reveal: state.open });
     updateListFade();
     syncOpen();
+  }
+
+  function updateOutlineRowLabels(rows) {
+    const elements = list ? Array.from(list.children) : [];
+    if (elements.length !== rows.length) return;
+    rows.forEach((row, index) => {
+      const element = elements[index];
+      const label = element.querySelector('.gtc-label');
+      if (label && label.textContent !== row.text) label.textContent = row.text;
+      element.dataset.promptIndex = String(row.promptIndex);
+      element.setAttribute('aria-label', row.kind === 'heading'
+        ? `小标题：${truncate(row.text, 500)}`
+        : `第 ${row.promptIndex + 1} 条提问：${truncate(row.text, 500)}`);
+    });
   }
 
   function updateRailMetrics() {
@@ -2697,7 +2786,13 @@
       return byKey;
     }
 
-    if (byKey) return null;
+    // A connected, rendered shell is already a valid mounted landing target.
+    // Scroll to it immediately; hydration can continue without entering the
+    // expensive history fallback path.
+    if (byKey && byKey.isConnected && isRendered(byKey)) {
+      turn.el = byKey;
+      return byKey;
+    }
 
     const domTurns = collectDomTurns();
     const match = domTurns.find((candidate) => (turn.key && candidate.key === turn.key)

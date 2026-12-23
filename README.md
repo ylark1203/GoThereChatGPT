@@ -30,7 +30,7 @@
 
 ### Brave
 
-1. 获取扩展目录。可以直接使用本目录，或解压 `dist/GoThere-ChatGPT-0.5.3.zip`。
+1. 获取扩展目录。可以直接使用本目录，或解压 `dist/GoThere-ChatGPT-0.5.4.zip`。
 2. 打开 `brave://extensions`。
 3. 打开右上角的“开发者模式”。
 4. 点击“加载已解压的扩展程序”，选择包含 `manifest.json` 的文件夹。
