@@ -70,11 +70,17 @@
   const NAVIGATION_ALIGN_ATTEMPTS = 5;
   const NAVIGATION_SETTLE_TIMEOUT = 1600;
   const NAVIGATION_SETTLE_QUIET = 120;
+  const NAVIGATION_STEP_SETTLE_QUIET = 60;
   const HISTORY_MAX_PASSES = 80;
   const HISTORY_CYCLE_MS = 450;
   const HISTORY_LOAD_TIMEOUT_MS = 3200;
   const HISTORY_IDLE_LIMIT = 6;
+  const HISTORY_UNRESPONSIVE_LIMIT = 2;
   const NATIVE_HISTORY_TIMEOUT_MS = 3500;
+  const NATIVE_HISTORY_NO_REACTION_MS = 420;
+  const NATIVE_HISTORY_SETTLE_MS = 180;
+  const SHELL_LOAD_TIMEOUT_MS = 1400;
+  const SHELL_NO_REACTION_MS = 350;
   const HISTORY_LOADING_RE = /loading\s+(?:earlier|older|previous|past)|加载.*(?:更早|历史|之前|过去)|(?:更早|历史|之前|过去).*加载/i;
   const API_PAGE_SIZE = 100;
   const API_MAX_PAGES = 30;
@@ -104,6 +110,7 @@
     hovering: false,
     hoverSuppressed: false,
     scrollContainer: null,
+    scrollContainerMeta: null,
     scanTimer: 0,
     closeTimer: 0,
     activeRaf: 0,
@@ -122,9 +129,13 @@
     navigationSeq: 0,
     navigation: null,
     nativeUrl: null,
+    pinnedLanding: null,
+    turnMutationSeq: 0,
+    lastTurnMutationAt: 0,
     statusTimer: 0,
   };
 
+  const pendingScrollBehavior = new WeakMap();
   let host = null;
   let shadow = null;
   let stage = null;
@@ -207,6 +218,8 @@
         if (mutation.type === 'characterData') {
           const parent = mutation.target.parentElement;
           if (parent && parent.closest(USER_CONTEXT_SELECTOR)) {
+            state.turnMutationSeq += 1;
+            state.lastTurnMutationAt = performance.now();
             scheduleScan();
             return;
           }
@@ -217,6 +230,8 @@
           ? mutation.target
           : mutation.target.parentElement;
         if (target && target.closest(ASSISTANT_SELECTOR)) continue;
+        state.turnMutationSeq += 1;
+        state.lastTurnMutationAt = performance.now();
         scheduleScan();
         return;
       }
@@ -278,7 +293,17 @@
         && sameHeadings(turn.headings, state.turns[index].headings));
 
     const scrollAnchor = turns.find((turn) => turn.el && turn.el.isConnected) || turns[0] || null;
-    state.scrollContainer = scrollAnchor ? findScrollContainer(scrollAnchor.el) : null;
+    const scrollContainer = scrollAnchor ? findScrollContainer(scrollAnchor.el) : null;
+    state.scrollContainer = scrollContainer;
+    if (scrollContainer && !isDocumentScroll(scrollContainer)) {
+      const style = window.getComputedStyle(scrollContainer);
+      state.scrollContainerMeta = {
+        container: scrollContainer,
+        reverse: style.display.endsWith('flex') && style.flexDirection === 'column-reverse',
+      };
+    } else {
+      state.scrollContainerMeta = null;
+    }
     if (!sameTurns) {
       const previousRows = state.rows;
       state.turns = turns;
@@ -304,31 +329,12 @@
 
   function collectTurns() {
     const domTurns = collectDomTurns();
-    const transcriptTurns = collectTranscriptTurns();
+    const lookup = createScanLookup(domTurns, state.turns);
+    const transcriptTurns = collectTranscriptTurns(lookup);
     if (transcriptTurns.length) return mergeTranscriptAndDom(transcriptTurns, domTurns);
 
     if (state.apiKey === state.routeKey && state.apiPrompts.length) {
-      const mountedKeys = new Set();
-      for (const domTurn of domTurns) {
-        for (const key of domTurn.keys || []) mountedKeys.add(key);
-      }
-      const apiTurns = state.apiPrompts.map((prompt) => {
-        const resolved = mountedKeys.has(prompt.key) ? resolveMessageElement(prompt.key) : null;
-        const el = resolved && isLoadedPromptElement(resolved) ? resolved : null;
-        const headings = (prompt.headings || []).map((rawHeading) => {
-          const heading = { ...rawHeading, el: null };
-          if (el) resolveHeadingElement(heading);
-          return heading;
-        });
-        return {
-          el,
-          roleEl: el,
-          text: prompt.text,
-          key: prompt.key,
-          keys: prompt.key ? [prompt.key] : [],
-          headings,
-        };
-      });
+      const apiTurns = resolveRawTurns(state.apiPrompts, lookup);
       return mergeApiAndDom(apiTurns, domTurns);
     }
 
@@ -344,7 +350,7 @@
       for (const node of nodes) {
         if (node.closest(`[${HOST_ATTR}]`)) continue;
         const description = describeDomUser(node);
-        if (!description || !isRendered(description.el)) continue;
+        if (!description || (description.el !== node && !isRendered(description.el))) continue;
 
         const text = previewOf(description.roleEl);
         if (!text) continue;
@@ -449,7 +455,7 @@
     return [...keys];
   }
 
-  function collectTranscriptTurns() {
+  function collectTranscriptTurns(lookup = null) {
     const script = document.getElementById(TRANSCRIPT_ID);
     if (script) {
       let rawTurns = null;
@@ -465,7 +471,7 @@
           turns: rawTurns,
         };
       }
-      if (rawTurns && rawTurns.length) return resolveRawTurns(rawTurns);
+      if (rawTurns && rawTurns.length) return resolveRawTurns(rawTurns, lookup);
     }
 
     const mobileScript = document.getElementById(MOBILE_DATA_ID);
@@ -483,24 +489,100 @@
           turns: rawTurns,
         };
       }
-      return resolveRawTurns(rawTurns);
+      return resolveRawTurns(rawTurns, lookup);
     }
 
     return [];
   }
 
-  function resolveRawTurns(rawTurns) {
+  function createScanLookup(domTurns, previousTurns) {
+    const domByKey = new Map();
+    for (const domTurn of domTurns || []) {
+      for (const key of domTurn.keys || []) {
+        if (!domByKey.has(key)) domByKey.set(key, domTurn);
+      }
+    }
+    const prevByKey = new Map();
+    for (const turn of previousTurns || []) {
+      if (turn.key && !prevByKey.has(turn.key)) prevByKey.set(turn.key, turn);
+      for (const key of turn.keys || []) {
+        if (!prevByKey.has(key)) prevByKey.set(key, turn);
+      }
+    }
+
+    let attrMap = null;
+    const messageElements = new Map();
+    const containerHeadings = new Map();
+    const getAttrMap = () => {
+      if (attrMap) return attrMap;
+      attrMap = new Map();
+      const addKey = (key, el) => {
+        if (key && !attrMap.has(key)) attrMap.set(key, el);
+      };
+      const selector = [
+        '[data-message-id]',
+        '[data-chatgpt-selection-message-id]',
+        '[data-turn-id-container]',
+        '[data-chatgpt-search-message-ids]',
+        '[data-turn-key]',
+      ].join(', ');
+      for (const el of document.querySelectorAll(selector)) {
+        addKey(el.getAttribute('data-message-id'), el);
+        addKey(el.getAttribute('data-chatgpt-selection-message-id'), el);
+        addKey(el.getAttribute('data-turn-id-container'), el);
+        const messageIds = el.getAttribute('data-chatgpt-search-message-ids');
+        if (messageIds) {
+          for (const part of messageIds.trim().split(/\s+/)) addKey(part, el);
+        }
+        addKey(el.getAttribute('data-turn-key'), el);
+      }
+      return attrMap;
+    };
+
+    return {
+      domByKey,
+      prevByKey,
+      getAttrMap,
+      getMessageElement(key) {
+        if (!key) return null;
+        if (messageElements.has(key)) return messageElements.get(key);
+        const el = resolveMessageElement(key, this);
+        messageElements.set(key, el);
+        return el;
+      },
+      getContainerHeadings(container) {
+        if (!container) return [];
+        if (containerHeadings.has(container)) return containerHeadings.get(container);
+        const list = extractContainerHeadings(container);
+        containerHeadings.set(container, list);
+        return list;
+      },
+    };
+  }
+
+  function resolveRawTurns(rawTurns, lookup = null) {
     if (!rawTurns || !rawTurns.length) return [];
 
     const turns = [];
     for (const raw of rawTurns) {
-      const resolved = resolveMessageElement(raw.key);
-      const el = resolved && isLoadedPromptElement(resolved) ? resolved : null;
-      const headings = (raw.headings || []).map((rawHeading) => {
-        const heading = { ...rawHeading, el: null };
-        resolveHeadingElement(heading);
-        return heading;
-      });
+      const domMatch = lookup && raw.key ? lookup.domByKey.get(raw.key) : null;
+      const prevTurn = lookup && raw.key ? lookup.prevByKey.get(raw.key) : null;
+      let el = null;
+      if (domMatch && domMatch.el && domMatch.el.isConnected) {
+        el = domMatch.el;
+      } else if (prevTurn && prevTurn.el && prevTurn.el.isConnected && isLoadedPromptElement(prevTurn.el)) {
+        el = prevTurn.el;
+      } else if (raw.key) {
+        const resolved = lookup ? lookup.getMessageElement(raw.key) : resolveMessageElement(raw.key);
+        el = resolved && isLoadedPromptElement(resolved) ? resolved : null;
+      }
+
+      const prevHeadings = prevTurn && Array.isArray(prevTurn.headings) ? prevTurn.headings : null;
+      const headings = (raw.headings || []).map((rawHeading, headingIndex) => resolveHeadingWithLookup(
+        rawHeading,
+        prevHeadings ? prevHeadings[headingIndex] : null,
+        lookup,
+      ));
       turns.push({
         el,
         roleEl: el,
@@ -607,22 +689,26 @@
     return turns;
   }
 
-  function resolveMessageElement(key) {
+  function resolveMessageElement(key, lookup = null) {
     if (!key) return null;
-    const escaped = escapeSelectorValue(key);
 
     let node = document.getElementById(key);
     if (!node) {
-      try {
-        node = document.querySelector([
-          `[data-message-id="${escaped}"]`,
-          `[data-chatgpt-selection-message-id="${escaped}"]`,
-          `[data-turn-id-container="${escaped}"]`,
-          `[data-chatgpt-search-message-ids~="${escaped}"]`,
-          `[data-turn-key="${escaped}"]`,
-        ].join(', '));
-      } catch {
-        node = null;
+      if (lookup) {
+        node = lookup.getAttrMap().get(key) || null;
+      } else {
+        const escaped = escapeSelectorValue(key);
+        try {
+          node = document.querySelector([
+            `[data-message-id="${escaped}"]`,
+            `[data-chatgpt-selection-message-id="${escaped}"]`,
+            `[data-turn-id-container="${escaped}"]`,
+            `[data-chatgpt-search-message-ids~="${escaped}"]`,
+            `[data-turn-key="${escaped}"]`,
+          ].join(', '));
+        } catch {
+          node = null;
+        }
       }
     }
 
@@ -1366,18 +1452,21 @@
   }
 
   async function waitForHistoryCycle(container, descriptor, sequence) {
+    const baselineMutationSeq = state.turnMutationSeq;
     await sleep(90);
     const started = performance.now();
     let sawLoader = isHistoryLoading();
+    let sawChange = sawLoader || state.turnMutationSeq !== baselineMutationSeq;
     let quietSince = performance.now();
     let lastTop = getScrollTopOf(container);
     let lastHeight = getScrollHeightOf(container);
 
     while (performance.now() - started < HISTORY_LOAD_TIMEOUT_MS) {
-      if (!isNavigationCurrent(sequence)) return;
-      if (findPromptElementFor(descriptor)) return;
+      if (!isNavigationCurrent(sequence)) return { progressed: sawChange };
+      if (findPromptElementFor(descriptor)) return { progressed: true };
 
       const loading = isHistoryLoading();
+      if (state.turnMutationSeq !== baselineMutationSeq) sawChange = true;
       const top = getScrollTopOf(container);
       const height = getScrollHeightOf(container);
       const now = performance.now();
@@ -1385,24 +1474,51 @@
       if (Math.abs(top - lastTop) > 2 || Math.abs(height - lastHeight) > 2) {
         lastTop = top;
         lastHeight = height;
+        sawChange = true;
         quietSince = now;
       }
       if (loading) {
         sawLoader = true;
+        sawChange = true;
         quietSince = now;
       } else if (now - quietSince >= (sawLoader ? 180 : HISTORY_CYCLE_MS)) {
-        return;
+        return { progressed: sawChange };
       }
       await sleep(70);
     }
+    return { progressed: sawChange };
   }
 
   async function sweepToPrompt(descriptor, sequence) {
     const container = ensureHistoryContainer();
     if (!container) return null;
-    let stalled = 0;
 
-    for (let step = 0; step < 14; step += 1) {
+    // If a placeholder shell for the target already exists in the DOM, aim at
+    // it directly rather than stepping blind screenfuls from the top.
+    if (descriptor.promptKey) {
+      for (let aim = 0; aim < 5; aim += 1) {
+        if (!isNavigationCurrent(sequence)) return null;
+        const found = findPromptElementFor(descriptor);
+        if (found) return found;
+        const shell = resolveMessageElement(descriptor.promptKey);
+        if (!shell) break;
+        const beforeTop = getScrollTopOf(container);
+        scrollToTurn(shell, 'auto');
+        await waitForScrollSettled(
+          container,
+          NAVIGATION_SETTLE_TIMEOUT,
+          NAVIGATION_STEP_SETTLE_QUIET,
+          sequence,
+        );
+        if (!isNavigationCurrent(sequence)) return null;
+        const hydrated = findPromptElementFor(descriptor);
+        if (hydrated) return hydrated;
+        if (Math.abs(getScrollTopOf(container) - beforeTop) < 3 && !isHistoryLoading()) break;
+      }
+    }
+
+    let stalled = 0;
+    for (let step = 0; step < 48; step += 1) {
       if (!isNavigationCurrent(sequence)) return null;
       const found = findPromptElementFor(descriptor);
       if (found) return found;
@@ -1412,9 +1528,14 @@
       if (current >= bounds.end - 4) break;
 
       setScrollTopOf(container,
-        Math.min(bounds.end, current + Math.max(220, getClientHeight(container) * 0.72)),
+        Math.min(bounds.end, current + Math.max(220, getClientHeight(container) * 0.8)),
         'auto');
-      await waitForScrollSettled(container, NAVIGATION_SETTLE_TIMEOUT, NAVIGATION_SETTLE_QUIET, sequence);
+      await waitForScrollSettled(
+        container,
+        NAVIGATION_SETTLE_TIMEOUT,
+        NAVIGATION_STEP_SETTLE_QUIET,
+        sequence,
+      );
       if (!isNavigationCurrent(sequence)) return null;
       scanConversation();
 
@@ -1428,6 +1549,7 @@
 
   async function loadPromptWithHistory(descriptor, sequence) {
     let idle = 0;
+    let unresponsive = 0;
     let lastMin = Infinity;
 
     for (let pass = 0; pass < HISTORY_MAX_PASSES; pass += 1) {
@@ -1445,7 +1567,7 @@
       await scrollToHistoryStart(container, sequence);
       if (!isNavigationCurrent(sequence)) return null;
 
-      await waitForHistoryCycle(container, descriptor, sequence);
+      const cycle = await waitForHistoryCycle(container, descriptor, sequence);
       if (!isNavigationCurrent(sequence)) return null;
       scanConversation();
       const found = findPromptElementFor(descriptor);
@@ -1457,9 +1579,17 @@
         return sweepToPrompt(descriptor, sequence);
       }
 
-      if (range.min < lastMin) idle = 0;
-      else idle += 1;
+      if (range.min < lastMin) {
+        idle = 0;
+        unresponsive = 0;
+      } else {
+        idle += 1;
+        if (cycle && cycle.progressed) unresponsive = 0;
+        else unresponsive += 1;
+      }
       lastMin = Math.min(lastMin, range.min);
+      // Exit early only when consecutive top-scroll cycles produced zero reaction.
+      if (unresponsive >= HISTORY_UNRESPONSIVE_LIMIT) return null;
       if (idle >= HISTORY_IDLE_LIMIT) return null;
     }
     return findPromptElementFor(descriptor);
@@ -1468,6 +1598,12 @@
   async function loadPromptWithNativeHistory(descriptor, sequence) {
     const messageId = descriptor.promptKey;
     if (!messageId) return null;
+
+    const container = ensureHistoryContainer();
+    const baselineTop = container ? getScrollTopOf(container) : 0;
+    const baselineHeight = container ? getScrollHeightOf(container) : 0;
+    const baselineMutationSeq = state.turnMutationSeq;
+    const baselineShell = resolveMessageElement(messageId);
 
     let originalMessageId = null;
     let hadMessageId = false;
@@ -1488,20 +1624,40 @@
     setStatus('正在通过对话历史定位…');
     const started = performance.now();
     let readySince = 0;
+    let reacted = false;
 
     try {
-      while (performance.now() - started < NATIVE_HISTORY_TIMEOUT_MS) {
+      while (true) {
         if (!isNavigationCurrent(sequence)) return null;
+        const elapsed = performance.now() - started;
         const element = findPromptElementFor(descriptor);
         if (element) {
+          reacted = true;
           if (!readySince) readySince = performance.now();
-          if (performance.now() - readySince >= 500) return element;
+          if (performance.now() - readySince >= NATIVE_HISTORY_SETTLE_MS) return element;
         } else {
           readySince = 0;
         }
-        await sleep(120);
+
+        if (!reacted) {
+          const currentUrl = new URL(location.href);
+          const urlConsumed = currentUrl.searchParams.get('messageId') !== messageId;
+          const scrollMoved = container
+            && (Math.abs(getScrollTopOf(container) - baselineTop) > 2
+              || Math.abs(getScrollHeightOf(container) - baselineHeight) > 2);
+          if (urlConsumed
+            || isHistoryLoading()
+            || state.turnMutationSeq !== baselineMutationSeq
+            || scrollMoved
+            || resolveMessageElement(messageId) !== baselineShell) {
+            reacted = true;
+          } else if (elapsed >= NATIVE_HISTORY_NO_REACTION_MS) {
+            return null;
+          }
+        }
+        if (elapsed >= NATIVE_HISTORY_TIMEOUT_MS) return null;
+        await sleep(60);
       }
-      return null;
     } finally {
       if (state.nativeUrl?.sequence === sequence) restoreNativeUrl(state.nativeUrl);
     }
@@ -1526,49 +1682,100 @@
   async function loadPromptAtShell(descriptor, sequence) {
     const shell = resolveMessageElement(descriptor.promptKey);
     if (!shell || isLoadedPromptElement(shell)) return null;
+
+    const container = findScrollContainer(shell) || document.scrollingElement;
+    const baselineHeight = container ? getScrollHeightOf(container) : 0;
+    const baselineShellHeight = shell.getBoundingClientRect().height;
+    const baselineShellChildren = shell.childElementCount;
+    const baselineMutationSeq = state.turnMutationSeq;
     scrollToTurn(shell, 'auto');
+
     const started = performance.now();
-    while (performance.now() - started < 1400) {
+    let reacted = false;
+    let detachedAt = 0;
+    while (performance.now() - started < SHELL_LOAD_TIMEOUT_MS) {
       if (!isNavigationCurrent(sequence)) return null;
       const target = findPromptElementFor(descriptor);
       if (target) return target;
-      await sleep(100);
+
+      if (!shell.isConnected) {
+        reacted = true;
+        const replacement = resolveMessageElement(descriptor.promptKey);
+        if (replacement && isLoadedPromptElement(replacement)) return replacement;
+        if (!isHistoryLoading()) {
+          if (!detachedAt) detachedAt = performance.now();
+          else if (performance.now() - detachedAt >= 90) return null;
+        } else {
+          detachedAt = 0;
+        }
+      } else if (!reacted) {
+        const heightChanged = (container && Math.abs(getScrollHeightOf(container) - baselineHeight) > 2)
+          || Math.abs(shell.getBoundingClientRect().height - baselineShellHeight) > 2;
+        if (isHistoryLoading()
+          || state.turnMutationSeq !== baselineMutationSeq
+          || shell.childElementCount !== baselineShellChildren
+          || heightChanged) {
+          reacted = true;
+        } else if (performance.now() - started >= SHELL_NO_REACTION_MS) {
+          return null;
+        }
+      }
+      await sleep(70);
     }
     return null;
   }
 
-  async function alignNavigationElement(resolver, sequence) {
-    let last = null;
+  function isElementAligned(el, container) {
+    const offset = getElementOffsetTop(el, container);
+    const desired = isDocumentScroll(container)
+      ? NAVIGATION_DOCUMENT_OFFSET
+      : NAVIGATION_ROW_OFFSET;
+    if (Math.abs(offset - desired) <= NAVIGATION_TOLERANCE) return true;
+    if (isNearTop(container)
+      && offset >= -NAVIGATION_TOLERANCE
+      && offset <= desired + NAVIGATION_TOLERANCE) {
+      return true;
+    }
+    const clientHeight = getClientHeight(container);
+    if (isNearBottom(container)
+      && offset >= desired - NAVIGATION_TOLERANCE
+      && offset <= Math.max(desired + NAVIGATION_TOLERANCE, clientHeight - 24)) {
+      return true;
+    }
+    return false;
+  }
 
+  async function alignNavigationElement(resolver, sequence) {
     for (let attempt = 0; attempt < NAVIGATION_ALIGN_ATTEMPTS; attempt += 1) {
       if (!isNavigationCurrent(sequence)) return null;
-      const el = await waitForNavigationTarget(resolver, sequence, attempt === 0 ? 1800 : 900);
+      const immediate = resolver();
+      const el = immediate && immediate.isConnected && isRendered(immediate)
+        ? immediate
+        : await waitForNavigationTarget(resolver, sequence, attempt === 0 ? 1800 : 900);
       if (!el) continue;
-      last = el;
       const container = findScrollContainer(el) || document.scrollingElement;
-      scrollToTurn(el, attempt === 0 ? null : 'auto');
-      await waitForScrollSettled(
-        container,
-        NAVIGATION_SETTLE_TIMEOUT,
-        NAVIGATION_SETTLE_QUIET,
-        sequence,
-      );
+      if (attempt === 0 && isElementAligned(el, container)) return el;
+
+      const beforeTop = getScrollTopOf(container);
+      scrollToTurn(el, 'auto');
+      const afterTop = getScrollTopOf(container);
+      if (Math.abs(afterTop - beforeTop) > 1 || !isElementAligned(el, container)) {
+        await waitForScrollSettled(
+          container,
+          NAVIGATION_SETTLE_TIMEOUT,
+          NAVIGATION_STEP_SETTLE_QUIET,
+          sequence,
+        );
+      }
       if (!isNavigationCurrent(sequence)) return null;
 
-      const fresh = await waitForNavigationTarget(resolver, sequence, 900);
+      const freshImmediate = resolver();
+      const fresh = freshImmediate && freshImmediate.isConnected && isRendered(freshImmediate)
+        ? freshImmediate
+        : await waitForNavigationTarget(resolver, sequence, 900);
       if (!fresh) continue;
-      last = fresh;
       const freshContainer = findScrollContainer(fresh) || document.scrollingElement;
-      const offset = getElementOffsetTop(fresh, freshContainer);
-      const desired = isDocumentScroll(freshContainer)
-        ? NAVIGATION_DOCUMENT_OFFSET
-        : NAVIGATION_ROW_OFFSET;
-      const nearBottom = isNearBottom(freshContainer);
-      if (Math.abs(offset - desired) <= NAVIGATION_TOLERANCE
-        || (nearBottom && offset >= desired - NAVIGATION_TOLERANCE
-          && offset < getClientHeight(freshContainer) * 0.45)) {
-        return fresh;
-      }
+      if (isElementAligned(fresh, freshContainer)) return fresh;
     }
 
     // Do not report success merely because the last recycled node still exists;
@@ -1581,16 +1788,11 @@
   // of failing the whole navigation transaction immediately.
   async function waitForNavigationTarget(resolver, sequence, timeout = 1800) {
     const started = performance.now();
-    let lastScan = 0;
     while (performance.now() - started < timeout) {
       if (!isNavigationCurrent(sequence)) return null;
       const target = resolver();
       if (target && target.isConnected && isRendered(target)) return target;
-      if (performance.now() - lastScan >= 180) {
-        scanConversation();
-        lastScan = performance.now();
-      }
-      await sleep(90);
+      await sleep(70);
     }
     return null;
   }
@@ -1602,7 +1804,6 @@
 
     for (let step = 0; step < 10; step += 1) {
       if (!isNavigationCurrent(sequence)) return null;
-      scanConversation();
       const found = findNavigationHeading(descriptor);
       if (found) return found;
 
@@ -1614,11 +1815,10 @@
           await waitForScrollSettled(
             findScrollContainer(container) || document.scrollingElement,
             NAVIGATION_SETTLE_TIMEOUT,
-            NAVIGATION_SETTLE_QUIET,
+            NAVIGATION_STEP_SETTLE_QUIET,
             sequence,
           );
           if (!isNavigationCurrent(sequence)) return null;
-          scanConversation();
           const mounted = findNavigationHeading(descriptor);
           if (mounted) return mounted;
         }
@@ -1640,7 +1840,7 @@
       await waitForScrollSettled(
         scroller,
         NAVIGATION_SETTLE_TIMEOUT,
-        NAVIGATION_SETTLE_QUIET,
+        NAVIGATION_STEP_SETTLE_QUIET,
         sequence,
       );
     }
@@ -1648,11 +1848,14 @@
   }
 
   async function revealDestination(sequence, descriptor) {
-    let prompt = await waitForNavigationTarget(
-      () => findPromptElementFor(descriptor),
-      sequence,
-      500,
-    );
+    let prompt = findPromptElementFor(descriptor);
+    if (!prompt && (isHistoryLoading() || performance.now() - state.lastTurnMutationAt < 250)) {
+      prompt = await waitForNavigationTarget(
+        () => findPromptElementFor(descriptor),
+        sequence,
+        500,
+      );
+    }
     if (!prompt) {
       const routeKey = getConversationRoute()?.key || '';
       setStatus('正在定位消息…');
@@ -1676,7 +1879,7 @@
     if (descriptor.kind === 'heading') {
       const initiallyVisible = Boolean(findNavigationHeading(descriptor));
       if (!initiallyVisible) setStatus('正在定位到小标题…');
-      await alignNavigationElement(() => findPromptElementFor(descriptor), sequence);
+      const alignedPrompt = await alignNavigationElement(() => findPromptElementFor(descriptor), sequence);
       if (!isNavigationCurrent(sequence)) return;
 
       const heading = await revealHeadingElement(descriptor, sequence);
@@ -1690,7 +1893,10 @@
         }
         scanConversation();
         const rowIndex = findNavigationRowIndex(descriptor);
-        if (rowIndex >= 0) applyActiveRow(rowIndex, { reveal: false });
+        if (rowIndex >= 0) {
+          setPinnedLanding(rowIndex, aligned);
+          applyActiveRow(rowIndex, { reveal: false });
+        }
         endNavigation(sequence);
         return;
       }
@@ -1701,7 +1907,10 @@
         kind: 'prompt',
         heading: null,
       });
-      if (promptIndex >= 0) applyActiveRow(promptIndex, { reveal: false });
+      if (promptIndex >= 0) {
+        setPinnedLanding(promptIndex, alignedPrompt || prompt);
+        applyActiveRow(promptIndex, { reveal: false });
+      }
       endNavigation(sequence, '已定位到所属提问，但这个小标题还没加载出来。', 5000);
       return;
     }
@@ -1714,7 +1923,10 @@
     }
     scanConversation();
     const rowIndex = findNavigationRowIndex(descriptor);
-    if (rowIndex >= 0) applyActiveRow(rowIndex, { reveal: false });
+    if (rowIndex >= 0) {
+      setPinnedLanding(rowIndex, aligned);
+      applyActiveRow(rowIndex, { reveal: false });
+    }
     endNavigation(sequence);
   }
 
@@ -1746,12 +1958,15 @@
 
   function isRendered(el) {
     if (!el || !el.isConnected) return false;
+    if (el.getClientRects().length === 0) return false;
     const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden') return false;
-    return el.getClientRects().length > 0;
+    return style.display !== 'none' && style.visibility !== 'hidden';
   }
 
   function previewOf(roleEl) {
+    if (!normalizeText(roleEl.textContent)) {
+      return hasMedia(roleEl) ? '图片/附件' : '';
+    }
     let text = '';
     for (const selector of CONTENT_SELECTORS) {
       const candidate = roleEl.matches(selector) ? roleEl : roleEl.querySelector(selector);
@@ -1931,16 +2146,48 @@
 
   function findHeadingElementIn(container, heading) {
     if (!container) return null;
-    const candidates = [];
+    return matchHeadingFromList(extractContainerHeadings(container), heading);
+  }
+
+  function extractContainerHeadings(container) {
+    if (!container || !container.querySelector(HEADING_SELECTOR)) return [];
+    const headings = [];
     for (const el of container.querySelectorAll(HEADING_SELECTOR)) {
       if (!isRendered(el)) continue;
       if (el.closest('[data-conversation-role]')) continue;
       if (el.closest(HEADING_USER_EXCLUDE_SELECTOR)) continue;
       if (el.closest('.sr-only, [aria-hidden="true"]')) continue;
-      if (normalizeHeadingText(el.textContent) !== heading.text) continue;
-      candidates.push(el);
+      const text = normalizeHeadingText(el.textContent);
+      if (!text) continue;
+      headings.push({ el, text, rawLevel: headingLevel(el) });
     }
-    return candidates.find((el) => headingLevel(el) === heading.rawLevel) || candidates[0] || null;
+    return headings;
+  }
+
+  function matchHeadingFromList(items, heading) {
+    if (!items || !items.length) return null;
+    const exact = items.find((item) => item.text === heading.text && item.rawLevel === heading.rawLevel);
+    if (exact) return exact.el;
+    const fallback = items.find((item) => item.text === heading.text);
+    return fallback ? fallback.el : null;
+  }
+
+  function resolveHeadingWithLookup(rawHeading, prevHeading, lookup) {
+    if (prevHeading
+      && prevHeading.text === rawHeading.text
+      && prevHeading.rawLevel === rawHeading.rawLevel
+      && prevHeading.el
+      && prevHeading.el.isConnected
+      && isRendered(prevHeading.el)) {
+      return { ...rawHeading, el: prevHeading.el };
+    }
+    const heading = { ...rawHeading, el: null };
+    if (!heading.messageKey) return heading;
+    const container = lookup ? lookup.getMessageElement(heading.messageKey) : resolveMessageElement(heading.messageKey);
+    if (!container) return heading;
+    const list = lookup ? lookup.getContainerHeadings(container) : extractContainerHeadings(container);
+    heading.el = matchHeadingFromList(list, heading);
+    return heading;
   }
 
   function resolveHeadingElement(heading) {
@@ -2057,6 +2304,7 @@
   }
 
   function rebuild(turns, rows = buildOutlineRows(turns)) {
+    state.pinnedLanding = null;
     const previousFocusRow = shadow.activeElement && shadow.activeElement.classList.contains('gtc-row')
       ? shadow.activeElement
       : null;
@@ -2177,8 +2425,13 @@
   function isReverseScrollContainer(container) {
     if (isDocumentScroll(container)) return false;
     if (container.scrollTop < -1) return true;
+    if (state.scrollContainerMeta && state.scrollContainerMeta.container === container) {
+      return state.scrollContainerMeta.reverse;
+    }
     const style = window.getComputedStyle(container);
-    return style.display.endsWith('flex') && style.flexDirection === 'column-reverse';
+    const reverse = style.display.endsWith('flex') && style.flexDirection === 'column-reverse';
+    state.scrollContainerMeta = { container, reverse };
+    return reverse;
   }
 
   function getScrollBounds(container) {
@@ -2209,22 +2462,29 @@
     const bounds = getScrollBounds(container);
     const target = clampScrollTop(top, bounds);
 
-    if (isDocumentScroll(container)) {
-      window.scrollTo({ top: target, behavior });
-      return target;
-    }
-
     if (behavior === 'smooth') {
+      if (isDocumentScroll(container)) {
+        window.scrollTo({ top: target, behavior: 'smooth' });
+        return target;
+      }
       container.scrollTo({ top: target, behavior: 'smooth' });
       return target;
     }
 
-    const previousBehavior = container.style.scrollBehavior;
-    container.style.scrollBehavior = 'auto';
-    container.scrollTop = target;
-    window.requestAnimationFrame(() => {
-      if (container.isConnected) container.style.scrollBehavior = previousBehavior;
-    });
+    const rootEl = isDocumentScroll(container) ? document.documentElement : container;
+    if (rootEl && !pendingScrollBehavior.has(rootEl)) {
+      pendingScrollBehavior.set(rootEl, rootEl.style.scrollBehavior);
+      rootEl.style.scrollBehavior = 'auto';
+      window.requestAnimationFrame(() => {
+        const original = pendingScrollBehavior.get(rootEl);
+        pendingScrollBehavior.delete(rootEl);
+        if (rootEl.isConnected && original !== undefined) {
+          rootEl.style.scrollBehavior = original;
+        }
+      });
+    }
+    if (isDocumentScroll(container)) window.scrollTo(0, target);
+    else container.scrollTop = target;
     return target;
   }
 
@@ -2256,9 +2516,29 @@
     return false;
   }
 
+  function setPinnedLanding(rowIndex, targetEl) {
+    if (rowIndex < 0) return;
+    const container = (targetEl ? findScrollContainer(targetEl) : null)
+      || state.scrollContainer
+      || document.scrollingElement;
+    state.pinnedLanding = {
+      rowIndex,
+      container,
+      scrollTop: getScrollTopOf(container),
+    };
+  }
+
   function computeActiveRowIndex() {
     if (!state.rows.length) return -1;
     const container = state.scrollContainer || document.scrollingElement;
+    if (state.pinnedLanding) {
+      if (state.pinnedLanding.container === container
+        && Math.abs(getScrollTopOf(container) - state.pinnedLanding.scrollTop) <= 2
+        && state.rows[state.pinnedLanding.rowIndex]) {
+        return state.pinnedLanding.rowIndex;
+      }
+      state.pinnedLanding = null;
+    }
 
     const resolvedIndexes = [];
     for (let index = 0; index < state.rows.length; index += 1) {
@@ -2283,6 +2563,23 @@
       );
     }
 
+    if (resolvedIndexes.length > 8) {
+      const firstTop = state.rows[resolvedIndexes[0]].el.getBoundingClientRect().top;
+      const lastTop = state.rows[resolvedIndexes[resolvedIndexes.length - 1]].el.getBoundingClientRect().top;
+      if (firstTop <= lastTop) {
+        if (firstTop > probe) return resolvedIndexes[0];
+        if (lastTop <= probe) return resolvedIndexes[resolvedIndexes.length - 1];
+        let low = 0;
+        let high = resolvedIndexes.length - 1;
+        while (low < high) {
+          const mid = (low + high + 1) >>> 1;
+          if (state.rows[resolvedIndexes[mid]].el.getBoundingClientRect().top <= probe) low = mid;
+          else high = mid - 1;
+        }
+        return resolvedIndexes[low];
+      }
+    }
+
     let active = -1;
     for (const index of resolvedIndexes) {
       if (state.rows[index].el.getBoundingClientRect().top <= probe) {
@@ -2292,13 +2589,18 @@
     return active >= 0 ? active : resolvedIndexes[0];
   }
 
+  function isNearTop(container) {
+    const bounds = getScrollBounds(container);
+    return getScrollTopOf(container) <= bounds.start + 4;
+  }
+
   function isNearBottom(container) {
     const bounds = getScrollBounds(container);
     return getScrollTopOf(container) >= bounds.end - 4;
   }
 
   function scheduleActiveUpdate() {
-    if (state.activeRaf) return;
+    if (state.navigation || state.activeRaf) return;
     state.activeRaf = window.requestAnimationFrame(() => {
       state.activeRaf = 0;
       if (!state.rows.length) return;
@@ -2368,6 +2670,8 @@
       return byKey;
     }
 
+    if (byKey) return null;
+
     const domTurns = collectDomTurns();
     const match = domTurns.find((candidate) => (turn.key && candidate.key === turn.key)
       || candidate.text === turn.text);
@@ -2410,6 +2714,7 @@
     }
 
     scrollToTurn(target);
+    setPinnedLanding(rowIndex, target);
     applyActiveRow(rowIndex, { reveal: state.open });
   }
 
@@ -2441,6 +2746,7 @@
     }
 
     scrollToTurn(target);
+    setPinnedLanding(rowIndex, target);
     applyActiveRow(rowIndex, { reveal: state.open });
   }
 
@@ -2450,17 +2756,14 @@
       ? NAVIGATION_DOCUMENT_OFFSET
       : NAVIGATION_ROW_OFFSET;
     const top = getScrollTopOf(container) + getElementOffsetTop(el, container) - offset;
-    const distance = Math.abs(top - getScrollTopOf(container));
-    const behavior = behaviorOverride
-      || (window.matchMedia('(prefers-reduced-motion: reduce)').matches
-        || distance > getClientHeight(container) * 3 ? 'auto' : 'smooth');
-    setScrollTopOf(container, top, behavior);
+    setScrollTopOf(container, top, behaviorOverride || 'auto');
   }
 
   function onUserNavigationIntent(event) {
-    if (!state.navigation || !event.isTrusted) return;
+    if (!event.isTrusted) return;
     if (event.composedPath().includes(host)) return;
-    cancelNavigation();
+    state.pinnedLanding = null;
+    if (state.navigation) cancelNavigation();
   }
 
   function onStageEnter() {
