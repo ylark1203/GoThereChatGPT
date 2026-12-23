@@ -63,6 +63,10 @@ globalThis.__GTC_STYLES__ = String.raw`
   display: none;
 }
 
+.gtc-stage[data-single='true'] {
+  display: none;
+}
+
 .gtc-stage,
 .gtc-stage * {
   box-sizing: border-box;

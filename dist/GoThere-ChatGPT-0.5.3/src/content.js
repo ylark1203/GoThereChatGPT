@@ -133,6 +133,7 @@
     turnMutationSeq: 0,
     lastTurnMutationAt: 0,
     statusTimer: 0,
+    tickPromptIndexes: [],
   };
 
   const pendingScrollBehavior = new WeakMap();
@@ -2312,12 +2313,14 @@
     const previousScrollTop = list.scrollTop;
 
     const ticksFragment = document.createDocumentFragment();
-    turns.forEach((turn, index) => {
+    const tickPromptIndexes = getRailPromptIndexes(turns.length);
+    tickPromptIndexes.forEach((promptIndex) => {
       const tick = document.createElement('span');
       tick.className = 'gtc-tick';
-      tick.dataset.promptIndex = String(index);
+      tick.dataset.promptIndex = String(promptIndex);
       ticksFragment.appendChild(tick);
     });
+    state.tickPromptIndexes = tickPromptIndexes;
 
     state.rows = rows;
     const rowsFragment = document.createDocumentFragment();
@@ -2333,6 +2336,7 @@
       ? `展开对话导航，共 ${turns.length} 条提问，${rows.length - turns.length} 个小标题`
       : '展开对话导航');
     stage.dataset.empty = turns.length ? 'false' : 'true';
+    stage.dataset.single = turns.length === 1 ? 'true' : 'false';
 
     if (!turns.length) {
       state.activeRowIndex = -1;
@@ -2361,11 +2365,17 @@
   }
 
   function updateRailMetrics() {
-    const count = state.turns.length;
+    const count = state.tickPromptIndexes.length;
     const railMaxHeight = Math.max(160, Math.min(460, (window.innerHeight || 800) * 0.58));
     const available = Math.max(120, railMaxHeight - 16);
     const pitch = count ? Math.max(0.4, Math.min(36, available / count)) : 36;
     rail.style.setProperty('--gtc-pitch', `${pitch}px`);
+  }
+
+  function getRailPromptIndexes(count) {
+    if (count <= 0) return [];
+    if (count <= 10) return Array.from({ length: count }, (_, index) => index);
+    return Array.from({ length: 10 }, (_, index) => Math.round(index * (count - 1) / 9));
   }
 
   function findScrollContainer(el) {
@@ -2616,7 +2626,9 @@
 
     if (state.activeRowIndex !== rowIndex || state.activePromptIndex !== promptIndex) {
       const oldRow = list.children[state.activeRowIndex];
-      const oldTick = tickContainer.children[state.activePromptIndex];
+      const oldTick = tickContainer.querySelector(
+        `.gtc-tick[data-prompt-index="${state.activePromptIndex}"]`,
+      );
       if (oldRow) {
         oldRow.classList.remove('is-active');
         oldRow.removeAttribute('aria-current');
@@ -2624,7 +2636,8 @@
       if (oldTick) oldTick.classList.remove('is-active');
       state.activeRowIndex = rowIndex;
       state.activePromptIndex = promptIndex;
-      const tick = tickContainer.children[promptIndex];
+      const tick = tickContainer.querySelector(`.gtc-tick[data-prompt-index="${promptIndex}"]`)
+        || findNearestRailTick(promptIndex);
       const active = list.children[rowIndex];
       if (tick) tick.classList.add('is-active');
       if (active) {
@@ -2646,6 +2659,20 @@
       list.scrollTop += rowRect.bottom - listRect.bottom + 4;
     }
     updateListFade();
+  }
+
+  function findNearestRailTick(promptIndex) {
+    let nearest = null;
+    let distance = Infinity;
+    for (const tick of tickContainer.children) {
+      const candidate = Number(tick.dataset.promptIndex);
+      const nextDistance = Math.abs(candidate - promptIndex);
+      if (nextDistance < distance) {
+        nearest = tick;
+        distance = nextDistance;
+      }
+    }
+    return nearest;
   }
 
   function updateListFade() {
